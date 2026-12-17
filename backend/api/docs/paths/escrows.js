@@ -4,9 +4,31 @@
  *   get:
  *     tags: [Escrows]
  *     summary: List escrows (paginated)
+ *     description: |
+ *       Tenant-isolated listing. Results are always scoped to the authenticated
+ *       tenant; escrows belonging to another tenant are never returned and are
+ *       indistinguishable from non-existent records (404 semantics on detail
+ *       routes). Cross-tenant access attempts are rejected with 403 and recorded
+ *       as audit events.
+ *
+ *       **Audit:** every call emits an `escrow.list` audit event containing
+ *       `tenantId`, `actorId`, `requestId`, `assetCode`, `assetIssuer`,
+ *       `feeBps`, `settlementId` (when applicable) and the applied filters.
+ *       Asset, fee, tenant and settlement identifiers are always logged and
+ *       returned together in error payloads so a failure can be reconciled
+ *       without losing context.
+ *
+ *       **Dependency failure / reconciliation:** if the indexer or database is
+ *       unavailable the request fails fast with 503 (no partial/silent data).
+ *       Clients may retry idempotent GETs with exponential backoff (base 250ms,
+ *       max 3 attempts, 5s timeout per attempt). In-flight settlement
+ *       reconciliation is performed by the background reconciler; the response
+ *       header `X-Reconciliation-Status` reports `pending|reconciled|failed`.
  *     security:
  *       - BearerAuth: []
+ *         TenantContext: []
  *     parameters:
+ *       - $ref: '#/components/parameters/TenantHeader'
  *       - $ref: '#/components/parameters/Page'
  *       - $ref: '#/components/parameters/Limit'
  *       - name: status
@@ -99,18 +121,40 @@
  *               hasPreviousPage: false
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
  *       429:
  *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/ServiceUnavailable'
  *
  * /api/escrows/broadcast:
  *   post:
  *     tags: [Escrows]
  *     summary: Broadcast a pre-signed create_escrow transaction to Stellar
- *     description: Submit a signed XDR transaction envelope to the Stellar network to create an escrow on-chain.
+ *     description: |
+ *       Submit a signed XDR transaction envelope to the Stellar network to create
+ *       an escrow on-chain. The operation is tenant-scoped: the tenant derived
+ *       from the bearer token must own the escrow referenced by the transaction,
+ *       otherwise the request is rejected with 403 and audited.
+ *
+ *       **Audit:** emits `escrow.broadcast` with `tenantId`, `actorId`,
+ *       `requestId`, `assetCode`, `assetIssuer`, `feeBps`, `settlementId`,
+ *       `txHash` and `outcome`. Asset, fee, tenant and settlement identifiers
+ *       are kept together in logs and error payloads.
+ *
+ *       **Retry / timeout / reconciliation:** broadcasting is idempotent on the
+ *       signed XDR hash. Clients may retry with exponential backoff (base
+ *       500ms, max 3 attempts, 10s timeout per attempt). If the network
+ *       submission times out the API returns 503 with the `settlementId` and
+ *       `txHash` so the client can poll `GET /api/escrows/{id}`; the background
+ *       reconciler resolves in-flight submissions and marks them
+ *       `reconciled` or `failed` (exposed via `X-Reconciliation-Status`).
  *     security:
  *       - BearerAuth: []
+ *         TenantContext: []
  *     requestBody:
  *       required: true
  *       content:
@@ -150,16 +194,36 @@
  *               $ref: '#/components/schemas/Error'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/ServiceUnavailable'
  *
  * /api/escrows/{id}:
  *   get:
  *     tags: [Escrows]
  *     summary: Get full escrow details including milestones
+ *     description: |
+ *       Tenant-isolated detail lookup. Escrows owned by another tenant return
+ *       404 (never leaking existence) and the attempt is recorded as an
+ *       `escrow.access_denied` audit event.
+ *
+ *       **Audit:** emits `escrow.view` with `tenantId`, `actorId`,
+ *       `requestId`, `escrowId`, `assetCode`, `assetIssuer`, `feeBps` and
+ *       `settlementId`. Asset, fee, tenant and settlement identifiers are kept
+ *       together in logs and error payloads.
+ *
+ *       **Retry / timeout / reconciliation:** GET is idempotent and safe to
+ *       retry with exponential backoff (base 250ms, max 3 attempts, 5s timeout
+ *       per attempt). In-flight settlement state is reported via the
+ *       `X-Reconciliation-Status` header (`pending|reconciled|failed`).
  *     security:
  *       - BearerAuth: []
+ *         TenantContext: []
  *     parameters:
+ *       - $ref: '#/components/parameters/TenantHeader'
  *       - name: id
  *         in: path
  *         required: true
@@ -195,18 +259,37 @@
  *                   resolvedAt: "2025-03-06T00:00:00Z"
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
  *       404:
  *         $ref: '#/components/responses/NotFound'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/ServiceUnavailable'
  *
  * /api/escrows/{id}/milestones:
  *   get:
  *     tags: [Escrows]
  *     summary: List milestones for an escrow (paginated)
+ *     description: |
+ *       Tenant-isolated milestone listing. The parent escrow must belong to the
+ *       authenticated tenant; otherwise 404 is returned and an
+ *       `escrow.access_denied` audit event is recorded.
+ *
+ *       **Audit:** emits `escrow.milestones.list` with `tenantId`, `actorId`,
+ *       `requestId`, `escrowId`, `assetCode`, `assetIssuer`, `feeBps` and
+ *       `settlementId`.
+ *
+ *       **Retry / timeout / reconciliation:** idempotent GET; retry with
+ *       exponential backoff (base 250ms, max 3 attempts, 5s timeout per
+ *       attempt). In-flight settlement state is reported via
+ *       `X-Reconciliation-Status`.
  *     security:
  *       - BearerAuth: []
+ *         TenantContext: []
  *     parameters:
+ *       - $ref: '#/components/parameters/TenantHeader'
  *       - name: id
  *         in: path
  *         required: true
@@ -232,18 +315,37 @@
  *                         $ref: '#/components/schemas/Milestone'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
  *       404:
  *         $ref: '#/components/responses/NotFound'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/ServiceUnavailable'
  *
  * /api/escrows/{id}/milestones/{milestoneId}:
  *   get:
  *     tags: [Escrows]
  *     summary: Get a single milestone
+ *     description: |
+ *       Tenant-isolated milestone lookup. The parent escrow must belong to the
+ *       authenticated tenant; otherwise 404 is returned and an
+ *       `escrow.access_denied` audit event is recorded.
+ *
+ *       **Audit:** emits `escrow.milestone.view` with `tenantId`, `actorId`,
+ *       `requestId`, `escrowId`, `milestoneId`, `assetCode`, `assetIssuer`,
+ *       `feeBps` and `settlementId`.
+ *
+ *       **Retry / timeout / reconciliation:** idempotent GET; retry with
+ *       exponential backoff (base 250ms, max 3 attempts, 5s timeout per
+ *       attempt). In-flight settlement state is reported via
+ *       `X-Reconciliation-Status`.
  *     security:
  *       - BearerAuth: []
+ *         TenantContext: []
  *     parameters:
+ *       - $ref: '#/components/parameters/TenantHeader'
  *       - name: id
  *         in: path
  *         required: true
@@ -265,8 +367,12 @@
  *               $ref: '#/components/schemas/Milestone'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
  *       404:
  *         $ref: '#/components/responses/NotFound'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/ServiceUnavailable'
  */
