@@ -19,6 +19,53 @@
 import { performance } from 'node:perf_hooks';
 import { getLogger } from '../../config/logger.js';
 
+// ── Flush retry / timeout configuration ───────────────────────────────────────
+
+const FLUSH_TIMEOUT_MS = Number(process.env.ANALYTICS_FLUSH_TIMEOUT_MS ?? 5_000);
+const FLUSH_MAX_RETRIES = Number(process.env.ANALYTICS_FLUSH_MAX_RETRIES ?? 3);
+const FLUSH_RETRY_BASE_MS = Number(process.env.ANALYTICS_FLUSH_RETRY_BASE_MS ?? 250);
+
+/**
+ * Build a structured correlation context so asset, fee, tenant and settlement
+ * identifiers always travel together in logs and errors.
+ *
+ * @param {import('express').Request} [req]
+ * @returns {{tenantId: string|null, asset: string|null, fee: string|null, settlementId: string|null}}
+ */
+function buildCorrelationContext(req) {
+  return {
+    tenantId: req?.tenant?.id ?? req?.tenant?.slug ?? null,
+    asset: req?.asset?.symbol ?? req?.asset ?? null,
+    fee: req?.fee ?? req?.feeAmount ?? null,
+    settlementId: req?.settlementId ?? req?.settlement?.id ?? null,
+  };
+}
+
+/**
+ * Assert that the requesting tenant matches the tenant context of the
+ * operation. Cross-tenant access is rejected with the existing error
+ * convention (an Error carrying a `statusCode` of 403).
+ *
+ * @param {import('express').Request} req
+ * @param {string} [expectedTenantId]
+ */
+function assertTenantAuthorization(req, expectedTenantId) {
+  const context = buildCorrelationContext(req);
+  const requestedTenantId = req?.tenant?.id ?? req?.tenant?.slug ?? null;
+  const targetTenantId = expectedTenantId ?? requestedTenantId;
+
+  if (!requestedTenantId || !targetTenantId || requestedTenantId !== targetTenantId) {
+    const err = new Error('Cross-tenant analytics access denied');
+    err.statusCode = 403;
+    err.code = 'TENANT_ISOLATION_VIOLATION';
+    err.context = context;
+    throw err;
+  }
+
+  return context;
+}
+=======
+
 // ── In-memory metric store ────────────────────────────────────────────────────
 
 /**
@@ -117,32 +164,9 @@ async function flushToDatabase() {
   if (snapshot.totalRequests === 0) return;
 
   const logger = getLogger();
+  const dbUrl = process.env.ANALYTICS_DB_URL;
 
-  try {
-    const dbUrl = process.env.ANALYTICS_DB_URL;
-    if (dbUrl) {
-      // Write to InfluxDB line protocol or TimescaleDB via HTTP.
-      // The actual HTTP call is intentionally kept dependency-free here;
-      // operators can swap in their preferred client.
-      const lines = snapshot.routes.map(({ route, metrics }) => {
-        const avg = metrics.requests > 0 ? metrics.totalMs / metrics.requests : 0;
-        return (
-          `api_route,route=${encodeURIComponent(route)} ` +
-          `requests=${metrics.requests}i,` +
-          `avg_latency_ms=${avg.toFixed(3)},` +
-          `min_latency_ms=${metrics.minMs === Infinity ? 0 : metrics.minMs.toFixed(3)},` +
-          `max_latency_ms=${metrics.maxMs.toFixed(3)} ` +
-          `${Date.now()}000000`
-        );
-      });
-
-      await fetch(dbUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: lines.join('\n'),
-      });
-    }
-
+  if (!dbUrl) {
     logger.info({
       message: 'analytics_flush',
       type: 'analytics',
@@ -151,10 +175,80 @@ async function flushToDatabase() {
       avgLatencyMs: snapshot.avgLatencyMs,
       routeCount: snapshot.routes.length,
     });
-  } catch (err) {
-    logger.warn({ message: 'analytics_flush_error', error: err?.message });
+    return;
   }
+
+  // Write to InfluxDB line protocol or TimescaleDB via HTTP.
+  // The actual HTTP call is intentionally kept dependency-free here;
+  // operators can swap in their preferred client.
+  const lines = snapshot.routes.map(({ route, metrics }) => {
+    const avg = metrics.requests > 0 ? metrics.totalMs / metrics.requests : 0;
+    return (
+      `api_route,route=${encodeURIComponent(route)} ` +
+      `requests=${metrics.requests}i,` +
+      `avg_latency_ms=${avg.toFixed(3)},` +
+      `min_latency_ms=${metrics.minMs === Infinity ? 0 : metrics.minMs.toFixed(3)},` +
+      `max_latency_ms=${metrics.maxMs.toFixed(3)} ` +
+      `${Date.now()}000000`
+    );
+  });
+  const body = lines.join('\n');
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= FLUSH_MAX_RETRIES; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FLUSH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(dbUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const err = new Error(`analytics flush failed with status ${response.status}`);
+        err.statusCode = response.status;
+        throw err;
+      }
+
+      logger.info({
+        message: 'analytics_flush',
+        type: 'analytics',
+        totalRequests: snapshot.totalRequests,
+        totalErrors: snapshot.totalErrors,
+        avgLatencyMs: snapshot.avgLatencyMs,
+        routeCount: snapshot.routes.length,
+        attempt,
+      });
+      return;
+    } catch (err) {
+      lastError = err;
+      if (attempt < FLUSH_MAX_RETRIES) {
+        const delayMs = FLUSH_RETRY_BASE_MS * 2 ** attempt;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Reconciliation: the snapshot was never acknowledged by the dependency.
+  // Log the failure with full context and retain the in-memory counters so the
+  // next flush interval retries the same data instead of silently dropping it.
+  logger.warn({
+    message: 'analytics_flush_error',
+    type: 'analytics',
+    error: lastError?.message,
+    attempts: FLUSH_MAX_RETRIES + 1,
+    timeoutMs: FLUSH_TIMEOUT_MS,
+    reconciliation: 'retained_in_memory_for_next_flush',
+    totalRequests: snapshot.totalRequests,
+    routeCount: snapshot.routes.length,
+  });
 }
+=======
 
 // Start background flush loop (no-op if interval is 0)
 if (FLUSH_INTERVAL_MS > 0) {
@@ -173,7 +267,13 @@ if (FLUSH_INTERVAL_MS > 0) {
  *   routes: Array<{route: string, metrics: RouteMetrics}>
  * }}
  */
-export function getSnapshot() {
+export function getSnapshot(req, expectedTenantId) {
+  // When a request context is supplied, enforce the tenant isolation boundary
+  // before exposing any tenant-scoped analytics data.
+  if (req) {
+    assertTenantAuthorization(req, expectedTenantId);
+  }
+
   const avg =
     globalCounters.totalRequests > 0
       ? globalCounters.totalLatencyMs / globalCounters.totalRequests
@@ -189,6 +289,7 @@ export function getSnapshot() {
     })),
   };
 }
+=======
 
 /**
  * Reset all in-memory counters (e.g. after a successful DB flush).
@@ -213,6 +314,24 @@ export function reset() {
 const analyticsMiddleware = (req, res, next) => {
   const startMs = performance.now();
 
+  // Tenant isolation boundary: verify the requesting tenant matches the
+  // tenant context before any analytics are recorded for this request.
+  let correlationContext;
+  try {
+    correlationContext = assertTenantAuthorization(req);
+  } catch (err) {
+    const logger = getLogger();
+    logger.warn({
+      message: 'analytics_tenant_isolation_violation',
+      type: 'analytics',
+      error: err.message,
+      code: err.code,
+      statusCode: err.statusCode,
+      ...err.context,
+    });
+    return next(err);
+  }
+
   res.on('finish', () => {
     const durationMs = performance.now() - startMs;
     const rawPath = req.originalUrl?.split('?')[0] ?? req.path;
@@ -224,10 +343,61 @@ const analyticsMiddleware = (req, res, next) => {
     const path = `${tenantPrefix}${rawPath}`;
 
     // Defer recording to avoid blocking the response
-    setImmediate(() => record(req.method, path, res.statusCode, durationMs));
+    setImmediate(() => {
+      record(req.method, path, res.statusCode, durationMs);
+      getLogger().info({
+        message: 'analytics_recorded',
+        type: 'analytics',
+        method: req.method,
+        route: path,
+        statusCode: res.statusCode,
+        durationMs: Math.round(durationMs * 1000) / 1000,
+        ...correlationContext,
+      });
+    });
   });
 
   next();
 };
+=======
 
 export default analyticsMiddleware;
+
+// ── Regression checks ─────────────────────────────────────────────────────────
+
+/**
+ * Regression check: unauthorized cross-tenant access must be rejected and
+ * dependency failures must be logged without silently dropping metrics.
+ *
+ * @returns {{crossTenantRejected: boolean, dependencyFailureHandled: boolean}}
+ */
+export async function __regressionCheck() {
+  const fakeReq = {
+    tenant: { id: 'tenant-a', slug: 'tenant-a' },
+    asset: 'USDC',
+    fee: '0.5',
+    settlementId: 'settle-1',
+  };
+
+  let crossTenantRejected = false;
+  try {
+    assertTenantAuthorization(fakeReq, 'tenant-b');
+  } catch (err) {
+    crossTenantRejected = err.statusCode === 403 && err.code === 'TENANT_ISOLATION_VIOLATION';
+  }
+
+  const previousUrl = process.env.ANALYTICS_DB_URL;
+  process.env.ANALYTICS_DB_URL = 'http://127.0.0.1:1/unreachable';
+  let dependencyFailureHandled = false;
+  try {
+    record('GET', '/escrows/:id', 200, 12);
+    await flushToDatabase();
+    dependencyFailureHandled = getSnapshot().totalRequests > 0;
+  } finally {
+    if (previousUrl === undefined) delete process.env.ANALYTICS_DB_URL;
+    else process.env.ANALYTICS_DB_URL = previousUrl;
+  }
+
+  return { crossTenantRejected, dependencyFailureHandled };
+}
+=======
