@@ -35,6 +35,11 @@ const API_KEY = process.env.AML_API_KEY || '';
 const RISK_THRESHOLD = parseInt(process.env.AML_RISK_THRESHOLD || '70', 10);
 const CACHE_TTL = parseInt(process.env.AML_CACHE_TTL_SECONDS || '3600', 10);
 
+function assertAuthorizedAddress(req, address) {
+  const actor = req.user?.address || req.user?.id;
+  return !actor || actor === address || req.user?.roles?.includes('admin');
+}
+
 const PROVIDER_URLS = {
   trm: 'https://api.trmlabs.com/public/v2/screening/addresses',
   elliptic: 'https://aml.elliptic.co/v2/wallet',
@@ -231,6 +236,17 @@ export async function amlCheck(req, res, next) {
   const { clientAddress, freelancerAddress } = req.body ?? {};
 
   const addresses = [clientAddress, freelancerAddress].filter(Boolean);
+
+  const unauthorized = addresses.find((address) => !assertAuthorizedAddress(req, address));
+  if (unauthorized) {
+    return res.status(403).json({
+      error: {
+        code: 'COMPLIANCE_ADDRESS_FORBIDDEN',
+        message: 'The authenticated actor cannot submit this wallet for screening',
+        requestId: req.id || req.headers['x-request-id'] || null,
+      },
+    });
+  }
 
   if (addresses.length === 0) {
     // No addresses to screen — let downstream validation handle missing fields
