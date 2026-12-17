@@ -36,6 +36,25 @@ All metrics exposed via prom-client at `/metrics`. Default labels: `{app="stella
 | `disputes_raised_total`      | Counter | Disputes      |
 | `milestones_completed_total` | Counter | Milestones    |
 
+## Dependency Timeout (Notifications & Auto-Refresh)
+
+All dependency-timeout metrics carry the TrustFi context labels `asset`, `fee`, `tenant`, and `settlement` so operators can correlate a timeout with the in-flight settlement it belongs to.
+
+| Metric                                    | Type      | Labels                                                                 | Description                                                                                   | Grafana Query                                                                                                   |
+| ----------------------------------------- | --------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `dependency_timeout_total`                | Counter   | dependency,operation,asset,fee,tenant,settlement                       | Dependency calls that exceeded their timeout budget                                           | `sum(rate(dependency_timeout_total[5m])) by (dependency,operation)`                                              |
+| `dependency_retry_total`                  | Counter   | dependency,operation,asset,fee,tenant,settlement,attempt               | Retry attempts issued after a timeout or transient failure                                    | `sum(rate(dependency_retry_total[5m])) by (dependency,attempt)`                                                 |
+| `dependency_timeout_duration_ms`          | Histogram | dependency,operation,asset,fee,tenant,settlement                       | Latency of timed-out dependency calls, buckets [50..10000]ms                                  | `histogram_quantile(0.95, sum(rate(dependency_timeout_duration_ms_bucket[5m])) by (le,dependency))`             |
+| `dependency_reconciliation_total`         | Counter   | dependency,operation,asset,fee,tenant,settlement,outcome               | In-flight operations reconciled after timeout (`outcome` = `recovered` \| `failed` \| `pending`) | `sum(rate(dependency_reconciliation_total[5m])) by (outcome)`                                                   |
+| `dependency_reconciliation_pending`       | Gauge     | dependency,operation,asset,fee,tenant,settlement                       | Operations still awaiting reconciliation (must not silently drop)                            | `sum(dependency_reconciliation_pending) by (dependency,settlement)`                                             |
+| `dependency_in_flight_operations`         | Gauge     | dependency,operation,asset,fee,tenant,settlement                       | Operations currently in flight and subject to timeout/retry                                   | `sum(dependency_in_flight_operations) by (operation)`                                                           |
+
+### Alerting / Reconciliation Notes
+
+- Alert on `increase(dependency_timeout_total[5m]) > 0` per `dependency` for notifications and auto-refresh paths.
+- Alert when `dependency_reconciliation_pending` stays non-zero for more than 10 minutes; these represent in-flight operations that have not yet been reconciled and must be retried or escalated rather than discarded.
+- `dependency_reconciliation_total{outcome="failed"}` indicates a timeout that could not be reconciled automatically; the associated `asset`, `fee`, `tenant`, and `settlement` labels identify the affected settlement for manual follow-up.
+
 ## Other
 
 - **Node.js**: Heap used, event loop lag (default prom-client)

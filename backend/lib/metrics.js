@@ -218,6 +218,32 @@ export const chaosInjectedTotal = new client.Counter({
   registers: [register],
 });
 
+// ── Dependency Timeout Metrics ────────────────────────────────────────────────
+
+const TRUSTFI_CONTEXT_LABELS = ['asset', 'fee', 'tenant', 'settlement'];
+
+export const dependencyTimeoutsTotal = new client.Counter({
+  name: 'dependency_timeouts_total',
+  help: 'Total number of dependency calls that exceeded their timeout budget',
+  labelNames: ['dependency', 'operation', ...TRUSTFI_CONTEXT_LABELS],
+  registers: [register],
+});
+
+export const dependencyTimeoutDuration = new client.Histogram({
+  name: 'dependency_timeout_duration_ms',
+  help: 'Duration of dependency calls that exceeded their timeout budget in milliseconds',
+  labelNames: ['dependency', 'operation', ...TRUSTFI_CONTEXT_LABELS],
+  buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+  registers: [register],
+});
+
+export const dependencyTimeoutReconciliationsTotal = new client.Counter({
+  name: 'dependency_timeout_reconciliations_total',
+  help: 'Total number of reconciliation attempts for timed-out dependency operations',
+  labelNames: ['dependency', 'operation', 'outcome', ...TRUSTFI_CONTEXT_LABELS],
+  registers: [register],
+});
+
 // ── Error Metrics ─────────────────────────────────────────────────────────────
 
 export const errorsTotal = new client.Counter({
