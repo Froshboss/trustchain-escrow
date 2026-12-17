@@ -60,9 +60,17 @@
  *           default: desc
  *       - $ref: '#/components/parameters/Page'
  *       - $ref: '#/components/parameters/Limit'
+ *       - $ref: '#/components/parameters/IdempotencyKey'
  *     responses:
  *       200:
- *         description: Search results with facets
+ *         description: >-
+ *           Search results with facets. When the optional `Idempotency-Key` header
+ *           is supplied, retries with the same key are deduplicated and reconciled
+ *           against the original in-flight operation; the response is replayed
+ *           rather than recomputed. In-flight operations are bounded by a 10s
+ *           timeout with up to 3 retries (exponential backoff, max 2s); unresolved
+ *           operations are reconciled asynchronously and logged with the asset,
+ *           fee, tenant, and settlement identifiers.
  *         content:
  *           application/json:
  *             schema:
@@ -186,8 +194,19 @@
  *   post:
  *     tags: [Search]
  *     summary: Rebuild the Elasticsearch index from the database (admin only)
+ *     description: >-
+ *       Settlement notification path for reindexing. Retries with the same
+ *       `Idempotency-Key` are deduplicated and reconciled against the original
+ *       in-flight operation instead of starting a duplicate reindex. In-flight
+ *       operations are bounded by a 10s timeout with up to 3 retries
+ *       (exponential backoff, max 2s); operations still in flight after the
+ *       timeout are reconciled asynchronously. All logs and errors include the
+ *       asset, fee, tenant, and settlement identifiers so failures can be
+ *       traced without silent data loss.
  *     security:
  *       - AdminApiKey: []
+ *     parameters:
+ *       - $ref: '#/components/parameters/IdempotencyKey'
  *     responses:
  *       200:
  *         description: Reindex started or completed
@@ -201,10 +220,51 @@
  *                 indexed:
  *                   type: integer
  *                   description: Number of documents indexed
+ *                 reconciled:
+ *                   type: boolean
+ *                   description: >-
+ *                     True when the response was replayed or reconciled from an
+ *                     earlier in-flight operation with the same Idempotency-Key.
+ *       400:
+ *         description: >-
+ *           Invalid input (e.g. malformed Idempotency-Key). Error context
+ *           includes asset, fee, tenant, and settlement identifiers.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       401:
  *         $ref: '#/components/responses/Unauthorized'
  *       403:
  *         $ref: '#/components/responses/Forbidden'
+ *       409:
+ *         description: >-
+ *           An operation with the same Idempotency-Key is still in flight and
+ *           could not be reconciled within the retry/timeout budget. Error
+ *           context includes asset, fee, tenant, and settlement identifiers.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       429:
+ *         $ref: '#/components/responses/TooManyRequests'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *
+ * components:
+ *   parameters:
+ *     IdempotencyKey:
+ *       name: Idempotency-Key
+ *       in: header
+ *       required: false
+ *       description: >-
+ *         Client-supplied idempotency key. Retries with the same key are
+ *         deduplicated and reconciled against the original in-flight operation
+ *         (bounded by a 10s timeout and up to 3 retries with exponential
+ *         backoff, max 2s). Logs and errors include asset, fee, tenant, and
+ *         settlement identifiers.
+ *       schema:
+ *         type: string
+ *         maxLength: 128
+ *         example: "settlement-7f3c9a2e-1"
  */
