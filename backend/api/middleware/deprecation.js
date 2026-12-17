@@ -54,6 +54,8 @@ export const deprecate = (config) => {
   }
 
   return (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Request-Id', req.id || req.headers['x-request-id'] || 'unknown');
     // Add Deprecation header (RFC 8594)
     res.setHeader('Deprecation', 'true');
 
@@ -206,6 +208,7 @@ export const addDeprecationToResponse = (config) => {
   const notice = createDeprecationNotice(config);
 
   return (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
     // Store original json method
     const originalJson = res.json.bind(res);
 
