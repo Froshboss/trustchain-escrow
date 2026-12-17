@@ -8,8 +8,84 @@
 import jwt from 'jsonwebtoken';
 import refreshTokenService from '../../services/refreshTokenService.js';
 import cookieUtils from '../../lib/cookieUtils.js';
+import logger from '../../lib/logger.js';
+import metrics from '../../lib/metrics.js';
+import retryUtils from '../../lib/retryUtils.js';
 
 const REFRESH_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes before expiry
+
+// Bounded timeout budget for refresh-token rotation, aligned with the
+// request timeout middleware so an in-flight refresh cannot stall the request.
+const REFRESH_TIMEOUT_MS = 5000;
+const REFRESH_MAX_RETRIES = 2;
+const REFRESH_RETRY_BASE_DELAY_MS = 100;
+
+/**
+ * Extract correlated TrustFi context (asset, fee, tenant, settlement) from the
+ * request so logs and metrics keep the identifiers together.
+ * @param {object} req - Express request
+ * @returns {object} Correlated identifiers
+ */
+function extractTrustFiContext(req) {
+  const body = req.body || {};
+  const params = req.params || {};
+  const headers = req.headers || {};
+
+  return {
+    asset: body.asset || params.asset || headers['x-trustfi-asset'] || 'unknown',
+    fee: body.fee || params.fee || headers['x-trustfi-fee'] || 'unknown',
+    tenant: body.tenantId || params.tenantId || headers['x-trustfi-tenant'] || 'unknown',
+    settlement:
+      body.settlementId || params.settlementId || headers['x-trustfi-settlement'] || 'unknown',
+  };
+}
+
+/**
+ * Wrap a promise with a bounded timeout so dependency calls cannot hang.
+ * @param {Promise} promise - Operation to bound
+ * @param {number} timeoutMs - Timeout budget
+ * @returns {Promise} Resolves/rejects with the operation or a timeout error
+ */
+function withTimeout(promise, timeoutMs) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const timeoutError = new Error(`Refresh dependency timed out after ${timeoutMs}ms`);
+      timeoutError.code = 'ETIMEDOUT';
+      timeoutError.isTimeout = true;
+      reject(timeoutError);
+    }, timeoutMs);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Emit structured metrics for a dependency timeout/failure.
+ * @param {object} context - Correlated TrustFi identifiers
+ * @param {number} durationMs - Observed duration
+ * @param {string} outcome - Outcome label
+ */
+function recordRefreshDependencyMetric(context, durationMs, outcome) {
+  const labels = {
+    asset: context.asset,
+    fee: context.fee,
+    tenant: context.tenant,
+    settlement: context.settlement,
+    outcome,
+  };
+
+  if (typeof metrics.incrementCounter === 'function') {
+    metrics.incrementCounter('trustfi_autorefresh_dependency_timeout_total', labels);
+  }
+  if (typeof metrics.observeHistogram === 'function') {
+    metrics.observeHistogram(
+      'trustfi_autorefresh_dependency_duration_ms',
+      durationMs,
+      labels,
+    );
+  }
+}
 
 /**
  * Middleware to auto-refresh access tokens
@@ -68,12 +144,55 @@ function autoRefreshMiddleware(options = {}) {
         originalUserAgent: req.get('User-Agent'),
       };
 
-      const newTokens = await refreshTokenService.rotateRefreshToken(
-        refreshToken,
-        deviceInfo,
-        req.ip,
-        req.get('User-Agent'),
-      );
+      const trustFiContext = extractTrustFiContext(req);
+      const startedAt = Date.now();
+
+      let newTokens;
+      try {
+        newTokens = await retryUtils.retry(
+          () =>
+            withTimeout(
+              refreshTokenService.rotateRefreshToken(
+                refreshToken,
+                deviceInfo,
+                req.ip,
+                req.get('User-Agent'),
+              ),
+              REFRESH_TIMEOUT_MS,
+            ),
+          {
+            maxRetries: REFRESH_MAX_RETRIES,
+            baseDelayMs: REFRESH_RETRY_BASE_DELAY_MS,
+            shouldRetry: (err) => err && (err.isTimeout || err.code === 'ETIMEDOUT'),
+          },
+        );
+      } catch (refreshError) {
+        const durationMs = Date.now() - startedAt;
+        const isTimeout =
+          refreshError && (refreshError.isTimeout || refreshError.code === 'ETIMEDOUT');
+
+        recordRefreshDependencyMetric(
+          trustFiContext,
+          durationMs,
+          isTimeout ? 'timeout' : 'error',
+        );
+
+        // Reconciliation: the original token remains valid for downstream
+        // handling; we never silently drop the request or token state.
+        logger.error('[AutoRefresh] Refresh dependency failure', {
+          message: refreshError && refreshError.message,
+          code: refreshError && refreshError.code,
+          timeout: isTimeout,
+          durationMs,
+          userId: decoded.userId,
+          asset: trustFiContext.asset,
+          fee: trustFiContext.fee,
+          tenant: trustFiContext.tenant,
+          settlement: trustFiContext.settlement,
+        });
+
+        return next();
+      }
 
       // Set new access token in response header
       res.setHeader('X-New-Access-Token', newTokens.accessToken);
@@ -86,10 +205,19 @@ function autoRefreshMiddleware(options = {}) {
       // Update the authorization header for downstream middleware
       req.headers.authorization = `Bearer ${newTokens.accessToken}`;
 
-      console.log(`[AutoRefresh] Token refreshed for user ${decoded.userId}`);
+      logger.info('[AutoRefresh] Token refreshed', {
+        userId: decoded.userId,
+        asset: trustFiContext.asset,
+        fee: trustFiContext.fee,
+        tenant: trustFiContext.tenant,
+        settlement: trustFiContext.settlement,
+      });
     } catch (error) {
       // Auto-refresh failed, but continue with original token
-      console.warn('[AutoRefresh] Failed to refresh token:', error.message);
+      logger.warn('[AutoRefresh] Failed to refresh token', {
+        message: error && error.message,
+        code: error && error.code,
+      });
     }
 
     next();
@@ -193,4 +321,6 @@ export default {
   needsRefresh,
   createRefreshRoute,
   REFRESH_THRESHOLD_MS,
+  REFRESH_TIMEOUT_MS,
+  REFRESH_MAX_RETRIES,
 };
